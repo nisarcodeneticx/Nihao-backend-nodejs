@@ -545,15 +545,7 @@ function mobileLessonType(value) {
 }
 
 function teachThenQuiz(exercises) {
-  const teaches = exercises.filter((exercise) => isTeach(exercise.exercise_type));
-  const quizzes = exercises.filter((exercise) => !isTeach(exercise.exercise_type));
-  if (!teaches.length || !quizzes.length) return exercises;
-  return teaches.concat(quizzes);
-}
-
-function isTeach(type) {
-  const value = String(type || '').trim().toUpperCase();
-  return value === 'TEACH_FRAME' || value === 'TEACH';
+  return exercises;
 }
 
 function mobileExerciseType(type) {

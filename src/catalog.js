@@ -17,6 +17,8 @@ const rows = {};
 const loading = {};
 let assembled;
 let assembling;
+let assembledAt = 0;
+const CACHE_MS = 20000;
 
 function invalidateCatalog() {
   Object.keys(TABLES).forEach((name) => {
@@ -25,6 +27,7 @@ function invalidateCatalog() {
   });
   assembled = null;
   assembling = null;
+  assembledAt = 0;
 }
 
 async function cachedTable(name) {
@@ -63,8 +66,13 @@ function values(list, key, valueKey) {
 }
 
 async function getCatalog() {
-  if (assembled) return assembled;
+  if (assembled && Date.now() - assembledAt < CACHE_MS) return assembled;
   if (!assembling) {
+    Object.keys(TABLES).forEach((name) => {
+      rows[name] = null;
+      loading[name] = null;
+    });
+    assembled = null;
     assembling = Promise.all([
       cachedTable('courses'),
       cachedTable('units'),
@@ -114,6 +122,7 @@ async function getCatalog() {
         topicsByWord: values(vocabTopics, 'vocabulary_id', 'topic'),
         wordCountByCourse
       };
+      assembledAt = Date.now();
       assembling = null;
       return assembled;
     }).catch((error) => {
