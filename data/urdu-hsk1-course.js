@@ -8,12 +8,13 @@ const CHOICE_TYPES = ['PICTURE_MATCH', 'LISTENING_CHOICE', 'FILL_IN_THE_BLANK'];
 const groups = new Map();
 const families = [
   '一 二 三 四 五 六 七 八 九 十', '我 你 他 她 您', '这 那 哪 谁 几',
-  '爸爸 妈妈 儿子 女儿 哥哥 弟弟 姐姐 妹妹', '学生 老师 朋友 同学 医生 先生 小姐',
+  '朋友 医生 司机 师傅 警察', '巴基斯坦 马来西亚 斯里兰卡 孟加拉国',
   '去 来 回 走 坐 住 到 在', '吃 喝 看 听 读 写 买 做 说 见 拿 放',
   '会 能 要 想 爱', '吧 吗 呢 了 的 过', '口 个 本 岁 遍 号 块 点 分',
-  '今天 明天 昨天 今年 现在 上午 下午 中午', '星期一 星期二 星期三 星期四 星期五 星期六 星期日',
-  '左边 右边 前面 后面 上面 下面', '医院 银行 商店 饭店 大学 学校 厕所',
-  '漂亮 便宜 好吃 高兴', '大 小 快 慢 热 冷 贵 饿 好', '书 茶 水 饭 菜 钱 车',
+  '今天 明天 刚才 现在 上午 下午 分钟', '地铁站 火车站 公交车 出租车 救护车 登机口',
+  '左边 右边 入口 出口 这儿 哪儿', '医院 银行 商店 酒店 机场 厕所 药店 前台',
+  '现金 手机 微信 小票 房卡 护照 钱包 行李', '扫码 改签 退票 取消 预订 退房 入住 换乘 下车 上车',
+  '面条 牛肉 鸡肉 猪肉 素菜 米饭 花生', '大 小 快 慢 远 辣 贵 好', '茶 水 菜 钱 车 票 鞋',
   '因为 所以 如果 虽然 但是 然后', '再 先 还 就 都 也 很 太 更'
 ].map(items => items.split(' '));
 for (const unit of UNIT_SPECS) {
@@ -105,7 +106,11 @@ function choose(type, answer, options, promptUr) {
   };
 }
 
-function fill(answer, options, urdu, cloze) {
+function fill(answer, options, urdu, tiles, index) {
+  const cloze = tiles.map((t, j) => index === j ? '____' : t).join('');
+  const readings = word(tiles.join('')).py.split(' ');
+  const offset = tiles.slice(0, index).reduce((n, t) => n + word(t).py.split(' ').length, 0);
+  readings.splice(offset, word(answer).py.split(' ').length, '____');
   return {
     type: 'FILL_IN_THE_BLANK',
     data: {
@@ -114,6 +119,7 @@ function fill(answer, options, urdu, cloze) {
       items: options,
       gloss: options.map(glossOf),
       promptUr: urdu + ' ' + cloze,
+      clozePinyin: readings.join(' '),
       pinyin: word(answer).py,
       urdu: word(answer).ur,
       promptEn: 'Fill the blank'
@@ -152,7 +158,7 @@ function tone(hanzi, toneNumber) {
       items: [hanzi],
       pinyin: word(hanzi).py,
       gloss: [glossOf(hanzi)],
-      promptUr: 'آواز سنیں، پھر صحیح ٹون چنیں۔',
+      promptUr: word(hanzi).ur + ' — آواز سنیں اور صحیح ٹون چنیں۔',
       promptEn: 'Pick the tone'
     }
   };
@@ -173,14 +179,13 @@ function practice(item, pool, variant) {
       const choices = optionsFor(answer, pool);
       if (!choices || tiles.filter(t => t === answer).length > 1 ||
           tiles.some((t, j) => j !== i && t.includes(answer))) continue;
-      return fill(answer, choices, meaning, tiles.map((t, j) => i === j ? '____' : t).join(''));
+      return fill(answer, choices, meaning, tiles, i);
     }
     return build(item, meaning, pool);
   }
   if (!options) throw new Error('Need three more comparable taught words for ' + item);
-  return variant % 2
-    ? choose('LISTENING_CHOICE', item, options, 'سن کر صحیح جواب چنیں۔')
-    : choose('PICTURE_MATCH', item, options, 'صحیح ترجمہ چنیں: ' + meaning);
+  return choose(variant % 2 ? 'LISTENING_CHOICE' : 'PICTURE_MATCH', item, options,
+    'درست چینی ترجمہ چنیں: ' + meaning);
 }
 
 function buildCourse() {
@@ -223,7 +228,7 @@ function buildCourse() {
     };
   });
   return {
-    description: 'اردو سے چینی: پہلے الفاظ سے مرکب جملوں تک',
+    description: 'چین میں روزمرہ گفتگو: تعارف، راستہ، خریداری، سفر اور مدد',
     hskLevel: 'HSK 1+',
     units
   };
@@ -299,9 +304,9 @@ check(course);
 
 // The stages share a single prerequisite and revision history.
 const stages = [
-  { id: 'nihao-urdu-v2-foundations', difficulty: 'Beginner', description: 'بنیادی الفاظ اور چھوٹے جملے', units: course.units.slice(0, 8) },
-  { id: 'nihao-urdu-v2-daily', difficulty: 'Intermediate', description: 'روزمرہ چینی اور گفتگو', units: course.units.slice(8, 21) },
-  { id: 'nihao-urdu-v2-patterns', difficulty: 'Advanced', description: 'موازنہ، شرط اور مرکب جملے', units: course.units.slice(21) }
+  { id: 'nihao-urdu-v2-foundations', difficulty: 'Beginner', description: 'چین میں پہلا دن: سلام، تعارف، راستہ اور قیمت', units: course.units.slice(0, 8) },
+  { id: 'nihao-urdu-v2-daily', difficulty: 'Intermediate', description: 'روزمرہ گفتگو: کھانا، خریداری، سواری، ہوٹل اور صحت', units: course.units.slice(8, 21) },
+  { id: 'nihao-urdu-v2-patterns', difficulty: 'Advanced', description: 'سفر میں مسائل کا حل: ٹکٹ، گم شدہ سامان اور منصوبوں میں تبدیلی', units: course.units.slice(21) }
 ];
 
 module.exports = { WORDS, course, stages, UNIT_SPECS, check };

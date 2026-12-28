@@ -449,7 +449,8 @@ function exerciseNode(exercise, lesson) {
     gloss: extractGloss(data),
     audioId: firstText(data, ['audioId', 'audio']),
     hint: extractHint(data),
-    pinyin: firstText(data, ['pinyin'])
+    pinyin: firstText(data, ['pinyin']),
+    clozePinyin: firstText(data, ['clozePinyin'])
   };
 }
 
