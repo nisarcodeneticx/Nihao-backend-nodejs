@@ -3,6 +3,7 @@ const { query, queryOne } = require('./db');
 const { notFound, isGuestUser, num, text } = require('./util');
 const { liveLessons, league, lightCourseProgress } = require('./progress');
 const { getCatalog, courseTotals } = require('./catalog');
+const { scramble } = require('./exercise-order');
 
 const router = express.Router();
 
@@ -40,33 +41,43 @@ router.get('/v1/home', async (req, res, next) => {
   try {
     const id = userId(req);
     const catalog = await getCatalog();
-    const course = catalog.courses[0];
-    if (!course) return res.json(okList('Home fetched successfully', null));
-    const totals = courseTotals(catalog, course.id);
-    const [journey, progress] = await Promise.all([
-      courseJourney(id, course.id, catalog),
-      lightCourseProgress(id, course.id, totals)
+    const courses = catalog.courses;
+    if (!courses.length) return res.json(okList('Home fetched successfully', null));
+    const [journey, ...results] = await Promise.all([
+      courseJourney(id, courses, catalog),
+      ...courses.map(c => lightCourseProgress(id, c.id, courseTotals(catalog, c.id)))
     ]);
-    const requested = text(req.query.unitId);
-    const unit = journey.nodes.find((node) => node.id === requested)
-      || journey.nodes.find((node) => node.unlocked || String(node.state).toLowerCase() === 'active')
-      || journey.nodes[0]
-      || null;
+    const ordered = journey.nodes.filter(node => node.totalLessons > 0);
+    const pending = ordered.find(node => node.completedLessons < node.totalLessons ||
+      (node.hasCheckpoint && !node.checkpointCompleted));
+    const unit = (!id && ordered.find(node => node.id === req.query.unitId)) || pending || ordered.at(-1);
+    const course = courses.find(c => c.id === unit?.courseId) || courses[0];
+    const progress = { ...results[0], completedUnits: pending ? ordered.indexOf(pending) : ordered.length };
+    for (const key of ['totalWords', 'completedWords', 'totalCrowns']) {
+      progress[key] = results.reduce((sum, result) => sum + result[key], 0);
+    }
+    progress.totalUnits = ordered.length;
+    const trail = ordered.map((node, index) => ({
+      ...node, index, unlocked: index <= progress.completedUnits,
+      courseLevel: text(catalog.coursesById.get(node.courseId)?.difficulty, 'Beginner'),
+      state: index < progress.completedUnits ? 'complete' : index === progress.completedUnits ? 'active' : 'locked',
+      lessons: journey.lessonsFor(node.id)
+    }));
     res.json(okList('Home fetched successfully', {
       course: {
         id: course.id,
         title: courseTitle(course),
         level: text(course.difficulty, 'Beginner'),
-        totalUnits: totals.totalUnits || journey.nodes.length,
-        totalWords: totals.totalWords,
+        totalUnits: progress.totalUnits,
+        totalWords: progress.totalWords,
         premium: false,
         unlocked: true,
-        progress: progress.completedUnits && totals.totalUnits
-          ? Math.round((progress.completedUnits / totals.totalUnits) * 100)
+        progress: progress.totalUnits
+          ? Math.round((progress.completedUnits / progress.totalUnits) * 100)
           : 0,
         coverImageUrl: course.cover_image_url
       },
-      units: journey.nodes,
+      units: trail,
       unitId: unit ? unit.id : null,
       lessons: unit ? journey.lessonsFor(unit.id) : [],
       progress
@@ -121,7 +132,7 @@ router.get('/v1/courses/:courseId/units', async (req, res, next) => {
     publishedCourse(req.params.courseId, catalog);
     const all = catalog.unitsByCourse.get(req.params.courseId) || [];
     const offset = Math.max(Number(req.query.offset || 0), 0);
-    const limit = Math.max(Number(req.query.limit || 10), 1);
+    const limit = Math.max(Number(req.query.limit || 50), 1);
     const from = Math.min(offset, all.length);
     const slice = all.slice(from, Math.min(from + limit, all.length));
     const unitIds = slice.map((unit) => unit.id);
@@ -205,7 +216,7 @@ router.get('/v1/lessons/:lessonId/exercises', async (req, res, next) => {
     const catalog = await getCatalog();
     const lesson = publishedLesson(req.params.lessonId, catalog);
     const exercises = teachThenQuiz(catalog.exercisesByLesson.get(lesson.id) || []);
-    res.json(okList('Exercises fetched successfully', exercises.map((exercise) => exerciseNode(exercise, lesson))));
+    res.json(okList('Exercises fetched successfully', exercises.map((exercise) => presentExercise(exercise, lesson))));
   } catch (error) { next(error); }
 });
 
@@ -235,7 +246,7 @@ router.get('/v1/api/lessons/:lessonId', async (req, res, next) => {
       exercises: exercises.map((exercise) => ({
         id: exercise.id,
         exerciseType: mobileExerciseType(exercise.exercise_type),
-        exerciseData: dataOf(exercise.exercise_data),
+        exerciseData: presentExerciseData(dataOf(exercise.exercise_data), exercise.exercise_type),
         exerciseOrder: exercise.exercise_order
       }))
     }));
@@ -291,8 +302,8 @@ function courseTitle(course) {
   return { ur: text(course.description, course.name), en: course.name };
 }
 
-async function courseJourney(id, courseId, catalog) {
-  const all = catalog.unitsByCourse.get(courseId) || [];
+async function courseJourney(id, courses, catalog) {
+  const all = courses.flatMap(course => catalog.unitsByCourse.get(course.id) || []);
   const unitIds = all.map((unit) => unit.id);
   const lessonRows = [];
   for (const unit of all) {
@@ -370,6 +381,7 @@ function unitNode(unit, index, lessons, progress, lessonProgressById) {
   const savedLessons = lessons.filter((lesson) => lessonSaved(lessonProgressById, lesson.id)).length;
   const base = {
     id: unit.id,
+    courseId: unit.course_id,
     index,
     title: { ur: unit.urdu_title, en: unit.hanzi_title },
     hanziTitle: unit.hanzi_title,
@@ -546,6 +558,62 @@ function mobileLessonType(value) {
 
 function teachThenQuiz(exercises) {
   return exercises;
+}
+
+function cleanPrompt(value) {
+  return String(value || '')
+    .replace(/\\n/g, ' ')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function shuffleList(list) {
+  const items = list.slice();
+  for (let index = items.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    const current = items[index];
+    items[index] = items[swap];
+    items[swap] = current;
+  }
+  return items;
+}
+
+function presentExerciseData(data, type) {
+  const copy = JSON.parse(JSON.stringify(data || {}));
+  if (copy.promptUr) copy.promptUr = cleanPrompt(copy.promptUr);
+  if (typeof copy.prompt === 'string') copy.prompt = cleanPrompt(copy.prompt);
+  const kind = String(type || '').toUpperCase();
+  const choice = ['PICTURE_MATCH', 'PIC', 'LISTENING_CHOICE', 'LISTEN', 'FILL_IN_THE_BLANK', 'FILL'].includes(kind);
+  if (choice && Array.isArray(copy.options) && copy.options.length > 1) {
+    copy.options = shuffleList(copy.options);
+    copy.items = copy.options.slice();
+  }
+  if (['TAP_TO_BUILD', 'BUILD'].includes(kind) && Array.isArray(copy.items) && copy.items.length > 1) {
+    const answer = String(copy.answer || '').split(/\s+/).filter(Boolean);
+    const mixed = scramble(copy.items, answer, shuffleList);
+    copy.items = mixed;
+    copy.options = mixed.slice();
+  }
+  return copy;
+}
+
+function presentExercise(exercise, lesson) {
+  const node = exerciseNode(exercise, lesson);
+  const data = presentExerciseData({
+    options: node.options,
+    items: node.items,
+    answer: node.answer,
+    promptUr: node.prompt && node.prompt.ur,
+    promptEn: node.prompt && node.prompt.en
+  }, exercise.exercise_type);
+  node.options = data.options;
+  node.items = data.items;
+  if (node.prompt) {
+    node.prompt.ur = data.promptUr || '';
+    node.prompt.en = data.promptEn || node.prompt.en;
+  }
+  return node;
 }
 
 function mobileExerciseType(type) {

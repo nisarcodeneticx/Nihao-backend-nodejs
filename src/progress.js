@@ -343,7 +343,7 @@ async function completeLesson(userId, lessonId, body, client) {
   if (!lesson || !isLive(lesson.status)) throw notFound('Lesson not found: ' + lessonId);
   await ensureCourseProgress(userId, lesson.course_id, client);
   const lessonProgress = await queryOne(
-    'SELECT * FROM user_lesson_progress WHERE user_id = $1 AND lesson_id = $2',
+    'SELECT * FROM user_lesson_progress WHERE user_id = $1 AND lesson_id = $2 FOR UPDATE',
     [userId, lessonId],
     client
   );
@@ -379,9 +379,8 @@ async function completeLesson(userId, lessonId, body, client) {
   );
   const progressMap = new Map(progressRows.map((row) => [row.lesson_id, row]));
   progressMap.set(lessonId, { ...lessonProgress, is_complete: true });
-  const unitComplete = unitLessons
-    .filter((item) => String(item.lesson_type).toUpperCase() !== 'CHECKPOINT')
-    .every((item) => progressMap.get(item.id)?.is_complete);
+  // The checkpoint is a real lesson. Count/unlock only once, after the final badge.
+  const unitComplete = unitLessons.every((item) => progressMap.get(item.id)?.is_complete);
   let unitState = unitProgress.state;
   if (unitComplete) unitState = 'complete';
   else if (String(unitState).toLowerCase() === 'locked') unitState = 'active';
@@ -417,7 +416,7 @@ async function completeLesson(userId, lessonId, body, client) {
     [userId, lesson.course_id],
     client
   );
-  const completedUnits = num(courseProgress.completed_units) + (unitComplete ? 1 : 0);
+  const completedUnits = num(courseProgress.completed_units) + (unitComplete && unitProgress.state !== 'complete' ? 1 : 0);
   const totalUnits = (await liveUnits(lesson.course_id, client)).length;
   const percent = totalUnits === 0 ? 0 : (completedUnits * 100) / totalUnits;
   await query(

@@ -1,9 +1,8 @@
 const fs = require('fs');
 const path = require('path');
 
-require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
-const { query, queryOne, withTx } = require('../src/db');
-const { WORDS, course } = require('../data/urdu-hsk1-course');
+const crypto = require('node:crypto');
+const { WORDS, course, stages } = require('../data/urdu-hsk1-course');
 
 const PREFERRED_COURSE = 'fdc30a79-625c-4c72-a3bb-d7decf8baa09';
 
@@ -12,6 +11,7 @@ function writeBackup() {
   const backup = {
     description: course.description,
     hskLevel: course.hskLevel,
+    stages: stages.map(({ units, ...stage }) => ({ ...stage, unitCount: units.length })),
     words: WORDS,
     units: course.units
   };
@@ -19,180 +19,97 @@ function writeBackup() {
   return file;
 }
 
-async function replaceCourse(target, authorId) {
+async function publish() {
+  require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
+  const { pool, query, queryOne, withTx } = require('../src/db');
+  if (!pool) throw new Error('DATABASE_URL is required');
   await withTx(async (client) => {
-    const unitIds = (await query('SELECT id FROM units WHERE course_id = $1', [target.id], client)).map((row) => row.id);
-    if (unitIds.length) {
-      await query(
-        'DELETE FROM exercises WHERE lesson_id IN (SELECT id FROM lessons WHERE unit_id = ANY($1::text[]))',
-        [unitIds],
-        client
-      );
-      await query(
-        'DELETE FROM user_lesson_progress WHERE lesson_id IN (SELECT id FROM lessons WHERE unit_id = ANY($1::text[]))',
-        [unitIds],
-        client
-      );
-      await query('DELETE FROM lessons WHERE unit_id = ANY($1::text[])', [unitIds], client);
-      await query('DELETE FROM user_unit_progress WHERE unit_id = ANY($1::text[])', [unitIds], client);
-      await query('DELETE FROM unit_topics WHERE unit_id = ANY($1::text[])', [unitIds], client);
-      await query('DELETE FROM unit_objectives WHERE unit_id = ANY($1::text[])', [unitIds], client);
-      await query('DELETE FROM units WHERE course_id = $1', [target.id], client);
+    const author = await queryOne("SELECT id FROM users WHERE upper(role) = 'ADMIN' ORDER BY created_at LIMIT 1", [], client);
+    const authorId = author?.id || null;
+    const legacy = await query(
+      `SELECT id FROM courses WHERE upper(status) <> 'ARCHIVED' AND
+       (id = $1 OR name IN ('HSK 1 Greetings', 'Easy Chinese Sentences', 'Medium Chinese Sentences'))`,
+      [PREFERRED_COURSE], client);
+    if (legacy.length) {
+      const ids = legacy.map(row => row.id);
+      const earned = await queryOne(
+        `SELECT 1 FROM user_lesson_progress p JOIN lessons l ON l.id = p.lesson_id
+         JOIN units u ON u.id = l.unit_id WHERE u.course_id = ANY($1::text[]) AND p.is_complete LIMIT 1`,
+        [ids], client);
+      if (earned) throw new Error('Existing learners found. Migrate their progress before switching curricula. Nothing was changed.');
+      await query("UPDATE courses SET status = 'ARCHIVED', updated_at = NOW() WHERE id = ANY($1::text[])", [ids], client);
     }
 
-    await query(
-      `UPDATE courses SET description = $2, hsk_level = $3, difficulty = 'Beginner', updated_at = NOW() WHERE id = $1`,
-      [target.id, course.description, course.hskLevel],
-      client
-    );
-    await query(
-      `UPDATE user_course_progress
-       SET completed_units = 0, completed_words = 0, progress_percent = 0, total_crowns = 0, updated_at = NOW()
-       WHERE course_id = $1`,
-      [target.id],
-      client
-    );
-    await query(
-      `UPDATE user_profiles SET current_unit_number = 1, current_lesson_number = 1, updated_at = NOW()
-       WHERE current_course_id = $1`,
-      [target.id],
-      client
-    );
+    // Send one batch per table instead of keeping the transaction open for
+    // thousands of round trips to the production database.
+    const words = Object.entries(WORDS).map(([hanzi, value]) => ({ id: crypto.randomUUID(), hanzi, ...value }));
+    await client.query(
+      `INSERT INTO vocabulary (id, hanzi, pinyin, tone, urdu_translation, hsk_level, created_by, created_at, updated_at)
+       SELECT COALESCE((SELECT v.id FROM vocabulary v WHERE v.hanzi = w.hanzi
+                        ORDER BY created_at DESC NULLS LAST LIMIT 1), w.id),
+              w.hanzi, w.py, w.tone, w.ur, 1, $2, NOW(), NOW()
+       FROM jsonb_to_recordset($1::jsonb) AS w(id text, hanzi text, py text, tone int, ur text)
+       ON CONFLICT (id) DO UPDATE SET pinyin = excluded.pinyin, tone = excluded.tone,
+         urdu_translation = excluded.urdu_translation, updated_at = NOW()`,
+      [JSON.stringify(words), authorId]);
 
-    for (const [hanzi, value] of Object.entries(WORDS)) {
-      const existing = await queryOne(
-        'SELECT id FROM vocabulary WHERE hanzi = $1 ORDER BY created_at DESC NULLS LAST LIMIT 1',
-        [hanzi],
-        client
-      );
-      if (existing) {
-        await query(
-          'UPDATE vocabulary SET pinyin = $2, tone = $3, urdu_translation = $4, hsk_level = 1, updated_at = NOW() WHERE id = $1',
-          [existing.id, value.py, value.tone, value.ur],
-          client
-        );
-      } else {
-        await query(
-          `INSERT INTO vocabulary (id, hanzi, pinyin, tone, urdu_translation, hsk_level, created_by, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,$5,1,$6,NOW(),NOW())`,
-          [crypto.randomUUID(), hanzi, value.py, value.tone, value.ur, authorId],
-          client
-        );
-      }
-    }
-
-    for (let unitIndex = 0; unitIndex < course.units.length; unitIndex += 1) {
-      const unit = course.units[unitIndex];
-      const unitId = crypto.randomUUID();
-      const taught = unit.lessons.reduce(
-        (sum, item) => sum + item.exercises.filter((exercise) => exercise.type === 'TEACH_FRAME').length,
-        0
-      );
+    const units = [], lessons = [], exercises = [], topics = [], objectives = [];
+    for (const [stageIndex, stage] of stages.entries()) {
       await query(
-        `INSERT INTO units (
-           id, course_id, unit_number, urdu_title, hanzi_title, grammar_point, hsk_level,
-           estimated_time, difficulty, status, version, published_at, created_by, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,'1',$7,'Easy','PUBLISHED',1,NOW(),$8,NOW(),NOW())`,
-        [unitId, target.id, unitIndex + 1, unit.urdu, unit.hanzi, unit.grammar, Math.max(taught, 8), authorId],
-        client
-      );
-      for (const topic of unit.topics) {
-        await query('INSERT INTO unit_topics (unit_id, topic) VALUES ($1,$2)', [unitId, topic], client);
-      }
-      for (const objective of unit.objectives) {
-        await query('INSERT INTO unit_objectives (unit_id, objective) VALUES ($1,$2)', [unitId, objective], client);
-      }
-      for (let lessonIndex = 0; lessonIndex < unit.lessons.length; lessonIndex += 1) {
-        const item = unit.lessons[lessonIndex];
-        const lessonId = crypto.randomUUID();
-        const teachCount = item.exercises.filter((exercise) => exercise.type === 'TEACH_FRAME').length;
-        await query(
-          `INSERT INTO lessons (
-             id, unit_id, lesson_number, lesson_type, urdu_title, instruction_text, difficulty, crowns,
-             status, exercises_count, words_count, created_by, created_at, updated_at
-           ) VALUES ($1,$2,$3,$4,$5,$6,'Easy',3,'PUBLISHED',$7,$8,$9,NOW(),NOW())`,
-          [lessonId, unitId, lessonIndex + 1, item.type, item.title, item.instruction, item.exercises.length, teachCount, authorId],
-          client
-        );
-        for (let order = 0; order < item.exercises.length; order += 1) {
-          const exercise = item.exercises[order];
-          await query(
-            `INSERT INTO exercises (id, lesson_id, exercise_type, exercise_data, exercise_order, created_by, created_at, updated_at)
-             VALUES ($1,$2,$3,$4,$5,$6,NOW(),NOW())`,
-            [crypto.randomUUID(), lessonId, exercise.type, exercise.data, order + 1, authorId],
-            client
-          );
+        `INSERT INTO courses (id, name, hsk_level, description, difficulty, status, created_by, created_at, updated_at, published_at)
+         VALUES ($1,$2,$3,$4,$5,'PUBLISHED',$6,NOW() + $7 * INTERVAL '1 second',NOW(),NOW())`,
+        [stage.id, 'NiHao Urdu ' + (stageIndex + 1), course.hskLevel, stage.description, stage.difficulty, authorId, stageIndex], client);
+      for (const [unitIndex, unit] of stage.units.entries()) {
+        const unitId = crypto.randomUUID();
+        const difficulty = stage.difficulty;
+        let taught = 0;
+        for (const [i, item] of unit.lessons.entries()) {
+          const lessonId = crypto.randomUUID();
+          const teachCount = item.exercises.filter(ex => ex.type === 'TEACH_FRAME').length;
+          taught += teachCount;
+          lessons.push({ id: lessonId, unit_id: unitId, seq: i + 1, type: item.type, title: item.title,
+            instruction: item.instruction, difficulty, steps: item.exercises.length, words: teachCount });
+          item.exercises.forEach((ex, j) => exercises.push({ ...ex, id: crypto.randomUUID(), lesson_id: lessonId, seq: j + 1 }));
         }
+        units.push({ id: unitId, course_id: stage.id, seq: unitIndex + 1, urdu: unit.urdu, hanzi: unit.hanzi,
+          grammar: unit.grammar, minutes: Math.max(taught, 8), difficulty });
+        unit.topics.forEach(topic => topics.push({ unit_id: unitId, topic }));
+        unit.objectives.forEach(objective => objectives.push({ unit_id: unitId, objective }));
       }
     }
-  });
-}
-
-async function refreshLiveCache(target) {
-  const password = process.env.ADMIN_PASSWORD;
-  if (!password) {
-    console.log('Live API cache was not refreshed. Restart the backend so it reloads the course.');
-    return;
-  }
-  const email = process.env.ADMIN_EMAIL || 'admin@nihao-urdu.com';
-  const base = process.env.API_BASE || 'https://nihao-backend-nodejs.vercel.app';
-  const login = await fetch(base + '/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password })
-  });
-  const loginBody = await login.json().catch(() => ({}));
-  const token = loginBody && loginBody.data && loginBody.data.token;
-  if (!login.ok || !token) {
-    console.log('Live API cache was not refreshed. Login status ' + login.status);
-    return;
-  }
-  const update = await fetch(base + '/api/courses/' + target.id, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + token
-    },
-    body: JSON.stringify({
-      name: target.name,
-      hskLevel: course.hskLevel,
-      description: course.description,
-      difficulty: 'Beginner',
-      status: 'PUBLISHED'
-    })
-  });
-  console.log(update.ok ? 'Live API cache refreshed' : 'Live API cache refresh failed: ' + update.status);
+    async function insert(rows, sql, authored = true) {
+      const args = [JSON.stringify(rows)];
+      if (authored) args.push(authorId);
+      const result = await client.query(sql, args);
+      if (result.rowCount !== rows.length) throw new Error('Incomplete release batch; rolling back');
+    }
+    await insert(units, `INSERT INTO units (id, course_id, unit_number, urdu_title, hanzi_title, grammar_point,
+      hsk_level, estimated_time, difficulty, status, version, published_at, created_by, created_at, updated_at)
+      SELECT id, course_id, seq, urdu, hanzi, grammar, '1', minutes, difficulty, 'PUBLISHED', 1, NOW(), $2, NOW(), NOW()
+      FROM jsonb_to_recordset($1::jsonb) AS u(id text, course_id text, seq int, urdu text, hanzi text, grammar text, minutes int, difficulty text)`);
+    await insert(topics, `INSERT INTO unit_topics (unit_id, topic)
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS t(unit_id text, topic text)`, false);
+    await insert(objectives, `INSERT INTO unit_objectives (unit_id, objective)
+      SELECT * FROM jsonb_to_recordset($1::jsonb) AS o(unit_id text, objective text)`, false);
+    await insert(lessons, `INSERT INTO lessons (id, unit_id, lesson_number, lesson_type, urdu_title, instruction_text,
+      difficulty, crowns, status, exercises_count, words_count, created_by, created_at, updated_at)
+      SELECT id, unit_id, seq, type, title, instruction, difficulty, 3, 'PUBLISHED', steps, words, $2, NOW(), NOW()
+      FROM jsonb_to_recordset($1::jsonb) AS l(id text, unit_id text, seq int, type text, title text, instruction text, difficulty text, steps int, words int)`);
+    await insert(exercises, `INSERT INTO exercises (id, lesson_id, exercise_type, exercise_data, exercise_order, created_by, created_at, updated_at)
+      SELECT id, lesson_id, type, data, seq, $2, NOW(), NOW()
+      FROM jsonb_to_recordset($1::jsonb) AS e(id text, lesson_id text, type text, data jsonb, seq int)`);
+    if (process.argv.includes('--dry-run')) throw new Error('DRY_RUN_ROLLBACK');
+  }).catch(error => {
+    if (error.message !== 'DRY_RUN_ROLLBACK') throw error;
+  }).finally(() => pool.end());
 }
 
 async function main() {
   const backup = writeBackup();
-  console.log('Backup written');
-  const courses = await query('SELECT id, name, status, created_at FROM courses ORDER BY created_at ASC NULLS LAST');
-  const live = courses.filter((row) => String(row.status || '').toUpperCase() !== 'ARCHIVED');
-  if (!live.length) throw new Error('No live course found');
-  const target = live.find((row) => row.id === PREFERRED_COURSE) || live[0];
-  console.log('Publishing into', target.id, target.name);
-  const author = await queryOne("SELECT id FROM users WHERE upper(role) = 'ADMIN' ORDER BY created_at ASC NULLS LAST LIMIT 1");
-  await replaceCourse(target, author ? author.id : null);
-  const rows = await query(
-    `SELECT u.unit_number, u.urdu_title AS unit_title, l.lesson_number, l.lesson_type, l.urdu_title AS lesson_title, l.exercises_count
-     FROM units u
-     JOIN lessons l ON l.unit_id = u.id
-     WHERE u.course_id = $1
-     ORDER BY u.unit_number, l.lesson_number`,
-    [target.id]
-  );
-  if (rows.length !== 20) throw new Error('Expected 20 lessons after publish, found ' + rows.length);
-  rows.forEach((row) => {
-    console.log(
-      row.unit_number + '.' + row.lesson_number,
-      row.lesson_type,
-      row.unit_title + ' / ' + row.lesson_title,
-      'x' + row.exercises_count
-    );
-  });
-  console.log('Backup file', path.basename(backup));
-  await refreshLiveCache(target);
+  console.log('Validated and exported', path.basename(backup));
+  if (process.argv.includes('--export-only')) return;
+  await publish();
+  console.log(process.argv.includes('--dry-run') ? 'Rolled back preview:' : 'Published', stages.length, 'courses;', course.units.length, 'units.');
 }
 
 main().catch((error) => {
