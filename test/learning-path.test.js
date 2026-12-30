@@ -18,9 +18,10 @@ test('published snapshot covers the whole progression, including cumulative revi
       const questions = lesson.exercises.filter(e => e.type !== 'TEACH_FRAME');
       assert.ok(questions.length >= 4);
       if (i === 0 && lessons.indexOf(lesson) < 2) assert.ok(cards.every(e => !isPhrase(e.data.answer)));
-      if (cards.some(e => isPhrase(e.data.answer))) assert.equal(cards.length, 1);
-      if (i > 0 && lesson.type !== 'NORMAL') {
-        assert.ok(questions.some(e => prior.has(e.data.answer.replace(/[\d ]/g, ''))));
+      if (cards.some(e => isPhrase(e.data.answer))) assert.ok(cards.length >= 1 && cards.length <= 4);
+      if (i > 0 && lesson === lessons[lessons.length - 1]) {
+        const asked = lessons.flatMap(entry => entry.exercises.filter(e => e.type !== 'TEACH_FRAME'));
+        assert.ok(asked.some(e => prior.has(e.data.answer.replace(/[\d ]/g, ''))));
       }
       for (const { type, data } of questions) {
         if (['PICTURE_MATCH', 'LISTENING_CHOICE'].includes(type)) {

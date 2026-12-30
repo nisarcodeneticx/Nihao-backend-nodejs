@@ -379,4 +379,21 @@ const units = [
     say('پیغام کی تصدیق', '我 已经 收到 了 你 的 消息', 'مجھے آپ کا پیغام پہلے ہی مل گیا ہے۔', 'پیغام ملنے کی تصدیق کریں اور پھر خود ہوٹل کا پتا مانگ کر گفتگو مکمل کریں۔'))
 ];
 
+// Add variations to existing sentence lessons without moving anyone's badge.
+// Prefer the closest pattern, but never schedule a sentence before its parts.
+const introduced = new Map();
+const lessons = units.flatMap(u => u.lessons);
+lessons.forEach((lesson, index) => lesson.items.forEach(item => introduced.set(item, index)));
+for (const [tokens, urdu] of Object.entries(require('./sentence-variants'))) {
+  const tiles = tokens.split(' ');
+  const first = Math.max(...tiles.map(t => introduced.get(t)));
+  if (!Number.isFinite(first) || introduced.has(tiles.join(''))) throw new Error('Invalid variant: ' + tokens);
+  const unit = units.find(u => u.lessons.includes(lessons[first]));
+  const candidates = unit.lessons.filter(l => lessons.indexOf(l) >= first && sentences.has(l.items[0]) && l.items.length < 4);
+  const score = l => sentences.get(l.items[0]).filter(t => tiles.includes(t)).length - (l.items.length - 1) * 2;
+  const target = candidates.sort((a, b) => score(b) - score(a))[0];
+  if (!target) throw new Error('No sentence lesson for ' + tokens);
+  target.items.push(...say(target.title, tokens, urdu, target.note).items);
+}
+
 module.exports = { units, sentences };

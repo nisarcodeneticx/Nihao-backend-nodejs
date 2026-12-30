@@ -4,6 +4,14 @@ const { isPhrase, splitWords, fillWords, fillSentence, sameMeaning } = require('
 const { inOrder, scramble } = require('../src/exercise-order');
 
 const CHOICE_TYPES = ['PICTURE_MATCH', 'LISTENING_CHOICE', 'FILL_IN_THE_BLANK'];
+const illustrated = new Set(('我 你 好 请 谢谢 再见 请问 朋友 听 说 不 厕所 酒店 地铁 银行 左边 右边 往 前 走 钱 ' +
+  '一 二 三 四 五 六 七 八 九 十 两 商店 买 菜单 米饭 面条 牛肉 水 茶 杯 杯子 鸡肉 猪肉 素菜 吃 辣 菜 机场 打车 现在 今天 明天 昨天 上午 下午 ' +
+  '地铁站 火车站 公交车 出租车 入口 出口 上车 下车 护照 房间 现金 扫码 小票 大 小 大号 小号 衣服 鞋 手机 消息 位置 打电话 高兴 ' +
+  '医院 医生 头疼 花生 药店 救护车 警察 行李 登机牌 票 高铁 钱包 车 航班 左 右 前面 拐 房卡 电梯 ' +
+  '好吃 早餐 水果 饭 见面 狗 猫 家 椅子 学校 颜色 找 电脑 电视 晚 星 看 电影 分钟 不舒服 停 热 冷 下雨 慢 人 ' +
+  '叫 名字 阿里 懂 这 那 多少 贵 可以 想 给 国 是 师傅 地址 到 点 我们 多久 坐 站 前台 预订 入住 退房 ' +
+  '老师 学生 穿 试 合适 认识 一起 登机口 取 北京 上海 晚点 改签 退票 取消 收到 发 微信 ' +
+  '巴基斯坦 孟加拉国 马来西亚 斯里兰卡 中国 美国 苹果').split(' '));
 
 const groups = new Map();
 const families = [
@@ -31,7 +39,8 @@ function word(hanzi) {
 
 function noteFor(hanzi) {
   const group = groups.get(hanzi);
-  return group.items[0] === hanzi ? group.note : 'آواز سنیں، معنی یاد کریں اور خود بولیں۔';
+  return group.items[0] === hanzi ? group.note : isPhrase(hanzi)
+    ? 'اب الفاظ کی تبدیلی پر غور کریں اور پورا جملہ بولیں۔' : 'آواز سنیں، معنی یاد کریں اور خود بولیں۔';
 }
 
 function glossOf(hanzi) {
@@ -84,7 +93,7 @@ function teach(hanzi) {
       items: [hanzi],
       answer: hanzi,
       promptUr: noteFor(hanzi),
-      promptEn: 'Learn'
+      mode: isPhrase(hanzi) ? 'sentence' : 'word'
     }
   };
 }
@@ -100,8 +109,7 @@ function choose(type, answer, options, promptUr) {
       options,
       items: options,
       gloss: options.map(glossOf),
-      promptUr,
-      promptEn: 'Choose'
+      promptUr
     }
   };
 }
@@ -121,8 +129,7 @@ function fill(answer, options, urdu, tiles, index) {
       promptUr: urdu + ' ' + cloze,
       clozePinyin: readings.join(' '),
       pinyin: word(answer).py,
-      urdu: word(answer).ur,
-      promptEn: 'Fill the blank'
+      urdu: word(answer).ur
     }
   };
 }
@@ -143,8 +150,7 @@ function build(sentence, promptUr, pool) {
       gloss: [{ en: sentence, ur: promptUr }].concat(mixed.map(glossOf)),
       promptUr,
       pinyin: word(sentence).py,
-      urdu: promptUr,
-      promptEn: 'Build'
+      urdu: promptUr
     }
   };
 }
@@ -158,68 +164,248 @@ function tone(hanzi, toneNumber) {
       items: [hanzi],
       pinyin: word(hanzi).py,
       gloss: [glossOf(hanzi)],
-      promptUr: word(hanzi).ur + ' — آواز سنیں اور صحیح ٹون چنیں۔',
-      promptEn: 'Pick the tone'
+      promptUr: word(hanzi).ur + ' — آواز سنیں اور صحیح ٹون چنیں۔'
     }
   };
 }
 
-function practice(item, pool, variant) {
-  const meaning = word(item).ur;
-  const phrase = isPhrase(item);
-  if (phrase && variant % 3 === 0) return build(item, meaning, pool);
-  if (!phrase && variant % 5 === 4 && item.length === 1 && word(item).tone > 0) {
-    return tone(item, word(item).tone);
+// Keep a playable base exercise for installed clients that predate these modes.
+function withCards(base, mode, candidates, limit = 4) {
+  const picked = [];
+  for (const item of candidates) {
+    if (picked.some(other => sameMeaning(item, other) || sound(item) === sound(other))) continue;
+    picked.push(item);
+    if (picked.length === limit) break;
   }
+  if (picked.length < 2) return base;
+  base.data.mode = mode;
+  base.data.cards = shuffle(picked).map(hanzi => ({ hanzi, py: word(hanzi).py, ur: word(hanzi).ur }));
+  return base;
+}
+
+function wordChoice(item, pool) {
   const options = optionsFor(item, pool);
-  if (phrase && (!options || variant % 3 === 1)) {
-    const tiles = splitWords(item);
-    for (const i of shuffle(tiles.map((_, index) => index))) {
-      const answer = tiles[i];
-      const choices = optionsFor(answer, pool);
-      if (!choices || tiles.filter(t => t === answer).length > 1 ||
-          tiles.some((t, j) => j !== i && t.includes(answer))) continue;
-      return fill(answer, choices, meaning, tiles, i);
-    }
-    return build(item, meaning, pool);
+  if (!options) throw new Error('No comparable choices for ' + item);
+  return choose('PICTURE_MATCH', item, options, 'درست چینی ترجمہ چنیں: ' + word(item).ur);
+}
+
+function listenChoice(item, pool) {
+  const options = optionsFor(item, pool);
+  if (!options) return null;
+  return choose('LISTENING_CHOICE', item, options, 'سن کر درست چینی چنیں: ' + word(item).ur);
+}
+
+function pairs(words, pool) {
+  const candidates = shuffle(words).concat(shuffle(pool.filter(t => !isPhrase(t))));
+  return withCards(wordChoice(candidates[0], pool), 'pairs', candidates, 5);
+}
+
+function sentenceDrill(item, pool, mode) {
+  const base = build(item, word(item).ur, pool);
+  if (mode === 'translate') {
+    const tokens = splitWords(item);
+    const overlap = t => splitWords(t).filter(part => tokens.includes(part)).length;
+    const similar = shuffle(pool.filter(isPhrase)).sort((a, b) => overlap(b) - overlap(a));
+    return withCards(base, mode, [item, ...similar]);
   }
-  if (!options) throw new Error('Need three more comparable taught words for ' + item);
-  return choose(variant % 2 ? 'LISTENING_CHOICE' : 'PICTURE_MATCH', item, options,
-    'درست چینی ترجمہ چنیں: ' + meaning);
+  if (mode === 'dictation') base.data.mode = mode;
+  return base;
+}
+
+function cloze(item, pool) {
+  const tiles = splitWords(item);
+  for (const i of shuffle(tiles.map((_, index) => index))) {
+    const answer = tiles[i];
+    const choices = optionsFor(answer, pool);
+    if (!choices || tiles.some((t, j) => j !== i && t.includes(answer))) continue;
+    return fill(answer, choices, word(item).ur, tiles, i);
+  }
+  return null;
+}
+
+function modeOf(exercise) {
+  if (exercise.data.mode) return exercise.data.mode;
+  if (exercise.type === 'TAP_TO_BUILD') return 'build';
+  if (exercise.type === 'LISTENING_CHOICE') return 'listen';
+  if (exercise.type === 'TONE_DRILL') return 'tone';
+  if (exercise.type === 'FILL_IN_THE_BLANK') return 'cloze';
+  if (exercise.type === 'PICTURE_MATCH') return 'choice';
+  return exercise.type;
+}
+
+function answerOf(exercise) {
+  return String(exercise.data.answer || '').replace(/[\d ]/g, '');
+}
+
+function introductions(items, pool) {
+  const visuals = pool.filter(t => illustrated.has(t));
+  const targets = shuffle(items.filter(t => illustrated.has(t)));
+  const drills = targets.slice(0, 4).map(t =>
+    withCards(wordChoice(t, pool), 'pictures', [t, ...shuffle(targets), ...shuffle(visuals)]));
+  if (!drills.length) drills.push(wordChoice(items[0], pool));
+  drills.push(pairs(items, pool));
+  return drills;
 }
 
 function buildCourse() {
   const pool = [];
   const history = [];
+  const quizCount = new Map();
+  const usedModes = new Map();
+  const lastBadge = new Map();
+  let badge = 0;
+
+  function remember(exercise) {
+    if (exercise.type === 'TEACH_FRAME') return exercise;
+    const item = answerOf(exercise);
+    const mode = modeOf(exercise);
+    quizCount.set(item, (quizCount.get(item) || 0) + 1);
+    const modes = usedModes.get(item) || new Set();
+    modes.add(mode);
+    usedModes.set(item, modes);
+    lastBadge.set(item, badge);
+    return exercise;
+  }
+
+  function unused(item, mode) {
+    return !(usedModes.get(item) || new Set()).has(mode);
+  }
+
+  function canRepeat(item, gap) {
+    const count = quizCount.get(item) || 0;
+    const last = lastBadge.get(item);
+    if (!(count > 0 && last != null && badge - last >= gap)) return false;
+    if (count < 2) return true;
+    return count < 3 && isPhrase(item) && unused(item, 'dictation');
+  }
+
+  function wordReview(item, pool) {
+    if (unused(item, 'listen')) {
+      const listen = listenChoice(item, pool);
+      if (listen) return listen;
+    }
+    if (item.length === 1 && word(item).tone > 0 && unused(item, 'tone')) return tone(item, word(item).tone);
+    if (unused(item, 'choice')) return wordChoice(item, pool);
+    return null;
+  }
+
+  function sentenceReview(item, pool) {
+    const order = (quizCount.get(item) || 0) >= 2 ? ['dictation', 'build', 'translate'] : ['build', 'dictation', 'translate'];
+    for (const mode of order) {
+      const drill = sentenceDrill(item, pool, mode);
+      if (unused(item, modeOf(drill))) return drill;
+    }
+    const blank = cloze(item, pool);
+    return blank && unused(answerOf(blank), 'cloze') ? blank : null;
+  }
+
+  function takeReviews(candidates, pool, limit, gap, used) {
+    const picked = [];
+    for (const item of shuffle(candidates)) {
+      if (picked.length >= limit) break;
+      if (used.has(item) || !canRepeat(item, gap)) continue;
+      const drill = isPhrase(item) ? sentenceReview(item, pool) : wordReview(item, pool);
+      if (!drill || used.has(answerOf(drill))) continue;
+      used.add(answerOf(drill));
+      picked.push(remember(drill));
+    }
+    return picked;
+  }
+
   const units = UNIT_SPECS.map((spec, index) => {
-    const current = spec.lessons.flatMap(l => l.items);
     const lessons = spec.lessons.map(({ title, items, note }) => {
+      badge += 1;
       const exercises = items.map(teach);
-      const previous = pool.slice();
       pool.push(...items);
-      const drills = shuffle(items).flatMap(item => [practice(item, pool, 0), practice(item, pool, 1)]);
-      // Recall after one, three and seven units, not just at the end of a chapter.
-      for (const gap of [1, 3, 7]) {
-        const older = history[index - gap];
-        if (older) drills.push(practice(shuffle(older)[0], pool, gap + index));
+      const phrases = items.filter(isPhrase);
+      const drills = [];
+      const used = new Set();
+      if (phrases.length) {
+        shuffle(phrases).forEach((sentence) => {
+          used.add(sentence);
+          drills.push(remember(sentenceDrill(sentence, pool, 'translate')));
+        });
+      } else {
+        introductions(items, pool).forEach((drill) => {
+          used.add(answerOf(drill));
+          drills.push(remember(drill));
+        });
       }
-      if (previous.length && drills.length < 6) {
-        shuffle(previous).slice(0, 6 - drills.length).forEach((item, i) => drills.push(practice(item, pool, i)));
+      // Spaced recall stays tiny: one older item, and only after a few badges.
+      drills.push(...takeReviews(pool.filter(item => !items.includes(item)), pool, 1, 3, used));
+      // A thin lesson may add one harder second look of a single new item.
+      if (drills.length < 4) {
+        for (const item of shuffle(items)) {
+          if (drills.length >= 4) break;
+          const drill = isPhrase(item) ? sentenceReview(item, pool) : wordReview(item, pool);
+          if (!drill) continue;
+          if (drills.some(entry => answerOf(entry) === answerOf(drill))) continue;
+          used.add(answerOf(drill));
+          drills.push(remember(drill));
+          break;
+        }
       }
-      exercises.push(...shuffle(drills));
+      for (const gap of [3, 2]) {
+        if (drills.some(entry => !items.includes(answerOf(entry)))) break;
+        for (const item of shuffle(pool)) {
+          if (drills.length >= 4) break;
+          if (used.has(item) || items.includes(item) || !canRepeat(item, gap)) continue;
+          const drill = isPhrase(item) ? sentenceReview(item, pool) : wordReview(item, pool);
+          if (!drill || used.has(answerOf(drill))) continue;
+          used.add(answerOf(drill));
+          drills.push(remember(drill));
+          break;
+        }
+      }
+      for (const item of shuffle(items)) {
+        if (drills.length >= 4) break;
+        const drill = isPhrase(item) ? sentenceReview(item, pool) : wordReview(item, pool);
+        if (!drill || drills.some(entry => answerOf(entry) === answerOf(drill) && modeOf(entry) === modeOf(drill))) continue;
+        used.add(answerOf(drill));
+        drills.push(remember(drill));
+      }
+      for (const sentence of shuffle(pool.filter(isPhrase))) {
+        if (drills.length >= 4) break;
+        if ((quizCount.get(sentence) || 0) >= 3 || !unused(sentence, 'dictation')) continue;
+        drills.push(remember(sentenceDrill(sentence, pool, 'dictation')));
+      }
+      exercises.push(...drills);
       return { title, type: 'NORMAL', instruction: note, exercises };
     });
     for (const type of ['REVIEW', 'CHECKPOINT']) {
+      badge += 1;
       const review = type === 'REVIEW';
-      const old = history.slice(-8).flat();
-      const targets = shuffle(current).slice(0, review ? 8 : 10).concat(shuffle(old).slice(0, 3));
-      const exercises = shuffle(targets).map((item, i) => practice(item, pool, i + (review ? 1 : 2)));
+      const current = spec.lessons.flatMap(lesson => lesson.items);
+      const older = history.slice(-2).flat();
+      const exercises = [];
+      const used = new Set();
+      exercises.push(...takeReviews(current.filter(isPhrase), pool, review ? 1 : 2, review ? 3 : 2, used));
+      exercises.push(...takeReviews(older.filter(isPhrase), pool, 1, 3, used));
+      exercises.push(...takeReviews(current.filter(item => !isPhrase(item)), pool, 2, 3, used));
+      if (exercises.length < 4) exercises.push(...takeReviews(pool, pool, 4 - exercises.length, 3, used));
+      for (const gap of [3, 2]) {
+        for (const item of shuffle(current.concat(pool))) {
+          if (exercises.length >= 4) break;
+          if (used.has(item) || !canRepeat(item, gap)) continue;
+          const drill = isPhrase(item) ? sentenceReview(item, pool) : wordReview(item, pool);
+          if (!drill || used.has(answerOf(drill))) continue;
+          used.add(answerOf(drill));
+          exercises.push(remember(drill));
+        }
+      }
+      if (exercises.length < 4) {
+        const words = current.filter(item => !isPhrase(item) && unused(item, 'pairs'));
+        if (words.length >= 2) {
+          const board = pairs(words, pool);
+          if (unused(answerOf(board), 'pairs')) exercises.push(remember(board));
+        }
+      }
       lessons.push({
         title: review ? 'دہرائی: ' + spec.urdu : 'چیک پوائنٹ',
-        type, instruction: 'نئے اور پچھلے اسباق کو ملا کر مشق کریں۔', exercises
+        type, instruction: 'صرف چند پچھلے جملے یا الفاظ، مشکل انداز میں دہرائیں۔', exercises
       });
     }
-    history.push(current);
+    history.push(spec.lessons.flatMap(lesson => lesson.items));
     const level = index < 8 ? 'بنیادی' : index < 21 ? 'درمیانی' : 'اعلیٰ مشق';
     return {
       urdu: level + ' · ' + spec.urdu, hanzi: spec.hanzi,
@@ -264,10 +450,29 @@ function check(course) {
     const signature = item.title + '|' + item.exercises.map((exercise) => exercise.type + ':' + exercise.data.answer + ':' + exercise.data.promptUr).join('|');
     if (signatures.has(signature)) throw new Error('Repeated lesson content: ' + item.title);
     signatures.add(signature);
+    if (item.exercises.filter((exercise) => exercise.type !== 'TEACH_FRAME').length < 4) {
+      throw new Error(item.title + ' has too few questions');
+    }
 
     item.exercises.forEach((exercise) => {
       const data = exercise.data;
-      shownIn(exercise).forEach((hanzi) => {
+      const cards = data.cards || [];
+      const target = data.answer.replace(/ /g, '');
+      if (/[a-z]/i.test([data.promptUr, data.urdu, ...data.gloss.map(g => g.ur), ...cards.map(c => c.ur)].join(''))) {
+        throw new Error('Non-Urdu prompt or translation: ' + target);
+      }
+      if (['pictures', 'pairs', 'translate'].includes(data.mode)) {
+        if (cards.length < 3 || new Set(cards.map(c => c.ur)).size !== cards.length ||
+            !cards.some(c => c.hanzi === target) || cards.some(c =>
+              c.ur !== word(c.hanzi).ur || c.py !== word(c.hanzi).py || isPhrase(c.hanzi) !== (data.mode === 'translate'))) {
+          throw new Error('Invalid cards for ' + target);
+        }
+        if (data.mode === 'pictures' && (item.type !== 'NORMAL' || !cards.every(c => illustrated.has(c.hanzi)) ||
+          !item.exercises.some(e => e.data.mode === 'word' && e.data.answer === target))) {
+          throw new Error('Picture outside word introduction: ' + target);
+        }
+      }
+      shownIn(exercise).concat(cards.map(c => c.hanzi)).forEach((hanzi) => {
         if (!taught.has(hanzi)) throw new Error(item.title + ' ' + exercise.type + ' uses untaught ' + hanzi);
       });
       if (exercise.type === 'TEACH_FRAME') {
@@ -280,6 +485,14 @@ function check(course) {
       }
       if (exercise.type === 'TAP_TO_BUILD' && inOrder(data.items, data.answer.split(' '))) {
         throw new Error(item.title + ' tiles reveal answer');
+      }
+      if (exercise.type === 'TAP_TO_BUILD') {
+        const remaining = data.items.slice();
+        for (const tile of data.answer.split(' ')) {
+          const i = remaining.indexOf(tile);
+          if (i < 0) throw new Error('Missing tile in ' + target);
+          remaining.splice(i, 1);
+        }
       }
       if (exercise.type === 'TONE_DRILL') {
         const hanzi = String(data.answer).replace(/\d/g, '');
@@ -295,6 +508,18 @@ function check(course) {
         }
       }
       if (exercise.type === 'FILL_IN_THE_BLANK' && !data.promptUr.includes('____')) throw new Error(item.title + ' fill has no blank');
+    });
+  });
+  const seenQuiz = new Map();
+  lessons.forEach((item) => {
+    item.exercises.filter((exercise) => exercise.type !== 'TEACH_FRAME').forEach((exercise) => {
+      const answer = answerOf(exercise);
+      const mode = modeOf(exercise);
+      const key = answer + ':' + mode;
+      if (seenQuiz.has(key)) throw new Error('Repeated ' + mode + ' quiz for ' + answer);
+      seenQuiz.set(key, true);
+      const count = [...seenQuiz.keys()].filter((entry) => entry.startsWith(answer + ':')).length;
+      if (count > 3) throw new Error(answer + ' is quizzed too often');
     });
   });
 }
